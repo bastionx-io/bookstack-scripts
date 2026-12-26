@@ -51,7 +51,7 @@ runtime_payload="$(cat -- "$asset_dir/bookstack-dr-backup"; printf '.')"
 runtime_payload="${runtime_payload%.}"
 service_payload="$(cat -- "$asset_dir/bookstack-dr-backup.service"; printf '.')"
 service_payload="${service_payload%.}"
-[[ "$(printf '%s' "$runtime_payload" | sha256sum)" == '772676071058bdeadeeab58a5cce884d6acb42b77b7fc815de6001833d4e1ddc  -' ]] || fatal 'Runtime payload hash mismatch'
+[[ "$(printf '%s' "$runtime_payload" | sha256sum)" == '983c1502570fea6255f73e093e4848a6ab48d3ce36954eb9f45b65339af9422f  -' ]] || fatal 'Runtime payload hash mismatch'
 [[ "$(printf '%s' "$service_payload" | sha256sum)" == 'ddcc7f56714e5938e620dace48a7e2d96e105412b98c2dc082808f120db97508  -' ]] || fatal 'Service payload hash mismatch'
 
 config_dir=/etc/bookstack-dr-backup

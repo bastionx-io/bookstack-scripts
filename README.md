@@ -13,10 +13,9 @@ archives or uploads application data, reboots or restarts services. No Git is
 needed on the target machine. Publishing/downloading these files does nothing
 until an operator deliberately executes a helper.
 
-## Publish only this public working tree
+## Public release allowlist
 
-Publish the **whole reviewed working tree of this folder, excluding `.git`**, to
-its separate clean public repository. Its exact file list is:
+Publish **only these reviewed files** to the separate clean public repository:
 
 ```text
 01-install-aws-cli.sh
@@ -29,12 +28,12 @@ lib/bookstack-dr-backup.service
 lib/bookstack-dr-backup.timer
 ```
 
-Do not publish the private parent project, its history, documentation, tests,
-configuration, identities, logs or machine-specific information. Keep all private
-values on the client VM or in approved private handoff records, never in this
-public tree. Review every public file before publication. Record the **full
-reviewed public commit ID** and share each helper's expected SHA-256 over an
-independently trusted channel.
+Exclude `.git`, local `tests/`, the private parent project, and all client
+configuration, identities, logs, diagnostic material and machine-specific
+information. Keep private values on the client VM or in approved private
+handoff records. Review every public file before publication. Share the **full
+reviewed public commit ID** and expected SHA-256 digests for the helpers and
+runtime over an independently trusted channel.
 
 `SHA256SUMS` covers the helpers, README and payloads. A manifest fetched from the
 same URL is a convenience check, **not independent authentication**. Establish
@@ -249,13 +248,18 @@ sudo /usr/local/sbin/bookstack-dr-backup --preflight
 `03` checks the **exported credentials/basic bucket access only**. It does not
 prove PUT permission or validate the configuration saved by `02`. Preflight
 checks the **actual saved configuration**, including bucket access, local
-permissions/capacity, bounded DB/source metadata and empty-input encryption;
-it does not upload or prove PUT permission either. Neither establishes backup
+permissions/capacity, bounded DB/source metadata and empty-input encryption.
+It also cleans recognized abandoned scratch under lock; it does not create or
+upload a backup or prove PUT permission. Neither check establishes backup
 readiness alone. Stop for private review on any failure; never bypass checks.
 
-Only after both succeed **and** vault-retrieved dummy decryption off production,
-current application/service health and all credential/lifecycle/readiness gates
-are confirmed, obtain **explicit pilot approval** for ONE supervised invocation:
+### Supervised backup and restore verification
+
+For a fresh setup, `03` and preflight must both succeed. For an existing install,
+follow the [upgrade procedure](#upgrade-an-existing-install-to-021). In either
+case, confirm vault-retrieved dummy decryption off production, application/service
+health and the credential, capacity and lifecycle checks above. Obtain **explicit
+approval** for one supervised invocation:
 
 ```bash
 sudo systemctl start --no-block bookstack-dr-backup.service
@@ -266,11 +270,88 @@ systemctl show bookstack-dr-backup.service -p ActiveState -p SubState -p Result 
 The start returns before the oneshot finishes. Check logs/state again after it
 finishes: expect `ActiveState=inactive`, `SubState=dead`, `Result=success` and
 `ExecMainStatus=0`. Success/0 before completion is not a completed backup result.
-During the pilot, keep the timer **uninstalled/disabled**. Observe BookStack responsiveness and
-resources throughout; only if degradation occurs under the approved pilot stop
-scope, manually stop **only the backup service** with
+For a fresh setup, keep the timer uninstalled or disabled during the pilot.
+For an upgrade, keep the existing timer stopped during verification. Observe
+BookStack responsiveness and resources throughout. If degradation occurs and
+pilot approval permits stopping the backup, stop **only the backup service** with
 `sudo systemctl stop bookstack-dr-backup.service`. Do not stop/restart application,
 database or security services, retry automatically or delete failed evidence.
+
+Using authorized Garage read access, check the run's exact prefix for
+`COMPLETE.json` and all four listed objects. Ignore prefixes without the marker.
+Download the set into a private off-production environment. Verify the marker's
+SHA-256 for `checksums.sha256` and check the downloaded files against that
+manifest. Decrypt using the vault-retrieved identity, restore the database and
+file archive into an isolated BookStack instance, and check that pages and
+uploaded files open. Keep the artifacts and results private; remote size checks
+alone do not prove recovery.
+
+## Phase 1 runtime behavior (0.2.1)
+
+The repository's 0.2.1 runtime passed local mocked regression tests. It has not
+been deployed to or tested on the live client VM or against Garage. This update
+does not change CipherNet connectivity, the configured backup path, or the
+timer. Phase 2 retention and Grafana monitoring are separate and are not
+implemented here; remote expiry is unchanged. Verify the existing Garage
+lifecycle rule separately rather than assuming it applies.
+
+- **Uploads:** Bucket checks, data uploads and post-upload `HEAD` checks retry
+  only recognized transient failures (including a post-PUT `HEAD` 404), up to
+  three attempts total per operation within `S3_TIMEOUT_SECONDS` and the shared
+  28-minute S3 deadline from runtime start. Permanent errors, exhausted retries
+  and size mismatches fail the run. Size verification is mandatory:
+  `VERIFY_REMOTE_SIZE` defaults to `true`, and a saved false value stops
+  preflight and backup. `COMPLETE.json` is uploaded last, after the other
+  objects pass size verification. If its PUT has an ambiguous transient failure,
+  the runtime does not repeat it; it checks the marker's size with a bounded
+  `HEAD`. If completion cannot be verified, inspect the exact Garage prefix
+  before assuming the marker is absent.
+- **Staging:** Each backup uses private scratch under the backup lock. Backup
+  and preflight clean recognized abandoned scratch under that same lock. With
+  `KEEP_FAILED_STAGING=true` (the default), a failure can retain one fully
+  packaged set: two encrypted archives, metadata and checksums, never the
+  plaintext file tree. A rollback slot protects the previous set during
+  replacement and is reconciled on the next run. Success does not clear a
+  prior retained set. `KEEP_FAILED_STAGING=false` disables new retention
+  without purging a prior retained set. Legacy and unrecognized entries are left
+  alone; an invalid or oversized retained slot is preserved and prevents new
+  retention pending private review.
+- **Capacity:** Defaults remain `MAX_STAGING_MIB=512` and `MIN_FREE_MIB=2048`.
+  The runtime checks the estimate, applies a per-file ceiling, and checks
+  active staging at phase boundaries. Retained sets are checked separately;
+  existing evidence still uses disk space and counts against free space. This
+  is not a filesystem quota or a guarantee that a source of a given size will
+  fit. If capacity checks fail, review source growth, free space and existing
+  evidence privately before approving a change to the limits.
+
+## Upgrade an existing install to 0.2.1
+
+`02-configure-backup.sh` is setup-only and refuses existing installs. Do not
+rerun it to upgrade. Leave the saved configuration, credentials and systemd
+unit files unchanged. Use an authorized maintenance window:
+
+1. Get the release at the independently supplied full reviewed commit. Check
+   `lib/bookstack-dr-backup` against its independently supplied SHA-256 and
+   verify the release with `sha256sum --check --strict SHA256SUMS`. A hash
+   downloaded with the release does not establish trust.
+2. Record the timer's state. If running, pause it with
+   `sudo systemctl stop bookstack-dr-backup.timer` without changing its enablement.
+   This does not stop an in-flight backup. Wait for `bookstack-dr-backup.service`
+   to be idle with no start pending, and ensure no manual backup or preflight is
+   running. Preserve a private copy of the installed runtime for rollback and
+   preserve existing backup artifacts and staging evidence before preflight.
+3. Review any existing `KEEP_FAILED_STAGING` and `VERIFY_REMOTE_SIZE` overrides
+   against the behavior above. Stop for separate approval if a configuration
+   change is needed. From the verified release directory, replace only the
+   runtime with `sudo install -o root -g root -m 0755 lib/bookstack-dr-backup /usr/local/sbin/bookstack-dr-backup`.
+   Check the installed file against the trusted digest, then run
+   `sudo /usr/local/sbin/bookstack-dr-backup --preflight`.
+4. With the timer still stopped, follow [supervised backup and restore
+   verification](#supervised-backup-and-restore-verification). On any failure,
+   keep the timer stopped and review privately before retrying or rolling back.
+   After successful Garage and restore verification, restart the timer only if
+   it was previously running (`sudo systemctl start bookstack-dr-backup.timer`)
+   and confirm its schedule with `systemctl list-timers --all bookstack-dr-backup.timer`.
 
 ## Optional daily timer — after a successful pilot
 

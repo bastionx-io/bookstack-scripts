@@ -6,7 +6,9 @@ set -Eeuo pipefail
 umask 077
 
 readonly SCRIPT_NAME="bookstack-dr-backup"
-readonly SCRIPT_VERSION="0.2.0"
+readonly SCRIPT_VERSION="0.2.1"
+# Leave two minutes of the service's 30 minutes for termination and cleanup.
+readonly S3_RUN_DEADLINE=$((SECONDS + 28 * 60))
 
 CONFIG_FILE="${BOOKSTACK_BACKUP_CONFIG:-/etc/bookstack-dr-backup/config}"
 MODE="backup"
@@ -17,7 +19,8 @@ Usage: bookstack-dr-backup [--preflight] [--help]
 
   --preflight  Validate configuration, tools, database access, table engines,
                source files, staging capacity, and S3 access configuration.
-               Does not create or upload a backup.
+               Clears abandoned managed scratch under lock; does not create
+               or upload a backup.
   --help       Show this help.
 
 The configuration path defaults to /etc/bookstack-dr-backup/config and can be
@@ -118,13 +121,14 @@ for setting in REQUIRE_ALL_INNODB KEEP_FAILED_STAGING VERIFY_REMOTE_SIZE; do
   esac
 done
 is_true "$REQUIRE_ALL_INNODB" || fatal "REQUIRE_ALL_INNODB must stay enabled; nontransactional backup is not supported"
+is_true "$VERIFY_REMOTE_SIZE" || fatal "VERIFY_REMOTE_SIZE must stay enabled; unverified publication is not supported"
 [[ "$S3_ENDPOINT_URL" == https://?* && "$S3_ENDPOINT_URL" != *'@'* ]] || fatal "S3_ENDPOINT_URL must use HTTPS without embedded credentials"
 [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]+$ ]] || fatal "S3_BUCKET must be a nonempty lowercase bucket name"
 S3_PREFIX="${S3_PREFIX#/}"
 S3_PREFIX="${S3_PREFIX%/}"
 [[ "$S3_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9/_-]*$ ]] || fatal "S3_PREFIX is empty or contains unsupported characters"
 
-for command_name in mysql mysqldump rsync tar gzip age sha256sum aws flock python3 stat df od timeout du find realpath; do
+for command_name in mysql mysqldump rsync tar gzip age sha256sum aws flock python3 stat df od timeout du mv realpath; do
   require_command "$command_name"
 done
 
@@ -164,8 +168,107 @@ done
 exec 9>"$LOCK_FILE"
 flock -n 9 || fatal "Another backup or preflight process holds $LOCK_FILE"
 
-# Do not delete failed evidence automatically or accumulate repeated failures.
-[[ -z "$(find "$STAGING_ROOT" -mindepth 1 -maxdepth 1 -print -quit)" ]] || fatal "Staging contains retained data; review it before another run"
+# Only this version's private, tagged slots are disposable. In particular,
+# never adopt or recursively clean the old timestamp-named staging trees.
+work_pattern="$STAGING_ROOT/.bookstack-work-v1"
+failed_dir="$STAGING_ROOT/.bookstack-failed-v1"
+rollback_dir="$STAGING_ROOT/.bookstack-rollback-v1"
+package_files=(database.sql.gz.age bookstack-files.tar.gz.age metadata.json checksums.sha256)
+
+managed_slot() {
+  local dir="$1" kind="$2" entry
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" && "$(stat -c %a -- "$dir")" == 700 ]] || return 1
+  [[ -f "$dir/.owned" && ! -L "$dir/.owned" && -O "$dir/.owned" && ! -s "$dir/.owned" ]] || return 1
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ ! -L "$entry" && -O "$entry" ]] || return 1
+    case "${entry##*/}" in
+      .owned|database.sql.gz.age|bookstack-files.tar.gz.age|metadata.json|checksums.sha256)
+        [[ -f "$entry" ]] || return 1 ;;
+      COMPLETE.json|.head-size) [[ "$kind" == scratch && -f "$entry" ]] || return 1 ;;
+      files) [[ "$kind" == scratch && -d "$entry" ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+new_slot() {
+  mktemp -d "$work_pattern.XXXXXXXXXX"
+}
+
+remove_work() {
+  local dir="$1" file
+  # Keep the tag until all data is gone, including if killed during cleanup.
+  rm -rf --one-file-system -- "$dir/files"
+  for file in "${package_files[@]}" COMPLETE.json .head-size .owned; do
+    rm -f -- "$dir/$file"
+  done
+  rmdir -- "$dir"
+}
+
+slot_within_cap() {
+  local dir="$1" kib
+  kib="$(run_bounded "$FILE_TIMEOUT_SECONDS" du -sk -- "$dir" | awk '{print $1}')" || return 1
+  [[ "$kib" =~ ^[0-9]+$ ]] && (( kib <= MAX_STAGING_MIB * 1024 ))
+}
+
+# In addition to allocated space, check the package's logical byte count
+# and exact file list (in particular no files/ tree).
+valid_package() {
+  local dir="$1" file bytes total=0
+  managed_slot "$dir" package || return 1
+  for file in "${package_files[@]}"; do
+    bytes="$(stat -c %s -- "$dir/$file")" || return 1
+    (( bytes > 0 && bytes <= MAX_STAGING_MIB * 1024 * 1024 - total )) || return 1
+    total=$((total + bytes))
+  done
+}
+
+# Recompute the known file list; never trust paths from a leftover manifest.
+verified_retained_package() (
+  local dir="$1" expected
+  valid_package "$dir" && slot_within_cap "$dir" || return 1
+  cd -- "$dir" || return 1
+  expected="$(run_bounded "$FILE_TIMEOUT_SECONDS" sha256sum "${package_files[@]:0:3}")" || return 1
+  [[ "$(stat -c %s checksums.sha256)" == "$((${#expected} + 1))" && "$(<checksums.sha256)" == "$expected" ]]
+)
+
+discard_rollback() {
+  local previous
+  # Only after a verified replacement exists. An interrupted deletion must
+  # leave ordinary disposable scratch, not a half-deleted rollback slot.
+  previous="$(new_slot)"
+  mv -T -- "$rollback_dir" "$previous"
+  remove_work "$previous"
+}
+
+# Reconcile either side of the atomic promotion before pruning any scratch.
+retention_safe=true
+for slot in "$failed_dir" "$rollback_dir"; do
+  if [[ -e "$slot" || -L "$slot" ]] && ! verified_retained_package "$slot"; then
+    log "WARNING: retention slot invalid, unrecognized or over MAX_STAGING_MIB; review privately; new retention disabled"
+    retention_safe=false
+    KEEP_FAILED_STAGING=false
+  fi
+done
+if [[ "$retention_safe" == true && -d "$rollback_dir" ]]; then
+  if [[ -d "$failed_dir" ]]; then
+    discard_rollback
+  else
+    mv -T -- "$rollback_dir" "$failed_dir"
+  fi
+fi
+
+for abandoned in "$work_pattern".??????????; do
+  [[ -e "$abandoned" || -L "$abandoned" ]] || continue
+  if [[ "${abandoned##*.}" =~ ^[a-zA-Z0-9]{10}$ ]] && managed_slot "$abandoned" scratch; then
+    log "Removing abandoned managed scratch under lock"
+    remove_work "$abandoned"
+  else
+    log "WARNING: unrecognized staging entry left untouched; review privately"
+  fi
+done
+workdir=""
 
 # A native per-file ceiling also bounds a runaway dump/archiver. It is not a
 # directory quota; source growth still requires free-space checks below.
@@ -217,14 +320,16 @@ estimated_staging_mib=$((db_size_mib * 2 + source_mib * 2 + 64))
 (( estimated_staging_mib <= MAX_STAGING_MIB )) || fatal "Estimated staging ${estimated_staging_mib} MiB exceeds MAX_STAGING_MIB=${MAX_STAGING_MIB}; review capacity before increasing it"
 
 check_staging_space() {
-  local additional_mib="$1" available_kib available_mib staged_kib
+  local additional_mib="$1" available_kib available_mib
   available_kib="$(df -Pk "$STAGING_ROOT" | awk 'NR == 2 {print $4}')"
   [[ "$available_kib" =~ ^[0-9]+$ ]] || fatal "Could not determine free staging space"
   available_mib=$((available_kib / 1024))
   (( available_mib >= MIN_FREE_MIB + additional_mib )) || fatal "Insufficient staging space: ${available_mib} MiB available; reserve ${MIN_FREE_MIB} MiB plus ${additional_mib} MiB required"
-  staged_kib="$(run_bounded "$FILE_TIMEOUT_SECONDS" du -sk -- "$STAGING_ROOT" | awk '{print $1}')"
-  [[ "$staged_kib" =~ ^[0-9]+$ ]] || fatal "Could not determine staging usage"
-  (( staged_kib <= MAX_STAGING_MIB * 1024 )) || fatal "Staging exceeded MAX_STAGING_MIB=${MAX_STAGING_MIB}"
+  # df already accounts for all previous evidence. Bound active and retained
+  # slots independently so one previous failure cannot consume the active cap.
+  if [[ -n "$workdir" ]]; then
+    slot_within_cap "$workdir" || fatal "Cannot verify active staging within MAX_STAGING_MIB=${MAX_STAGING_MIB}"
+  fi
 }
 # ponytail: phase-boundary checks are not an atomic directory byte quota;
 # use a dedicated quota/filesystem if source growth demands a hard total cap.
@@ -233,17 +338,64 @@ check_staging_space "$estimated_staging_mib"
 # Do not accidentally use a more privileged credential inherited by the caller.
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
 export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION" AWS_PROFILE AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE
-export AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" AWS_MAX_ATTEMPTS=2 AWS_RETRY_MODE=standard
+export AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" AWS_MAX_ATTEMPTS=1 AWS_RETRY_MODE=standard
 if [[ -n "$AWS_CA_BUNDLE" ]]; then
   export AWS_CA_BUNDLE
 fi
 
 aws_command=(aws --endpoint-url "$S3_ENDPOINT_URL" --cli-connect-timeout 5 --cli-read-timeout 30)
+# AWS CLI reports service errors as '(Code)'. Never infer retryability from
+# arbitrary message text when a specific, non-transient code is present.
+s3_transient() {
+  local operation="$1" status="$2" message="${3,,}"
+  case "$status" in 129|130|137|143) return 1 ;; esac
+  if [[ "$message" =~ \(([a-z0-9._-]+)\) ]]; then
+    case "${BASH_REMATCH[1]}" in
+      404|notfound|nosuchkey) [[ "$operation" == head-object ]] ;;
+      408|429|500|502|503|504|requesttimeout|requesttimeoutexception|slowdown|throttling|throttlingexception|\
+      toomanyrequestsexception|internalerror|internalfailure|internalservererror|serviceunavailable) return 0 ;;
+      *) return 1 ;;
+    esac
+  else
+    # GNU timeout or a known transport diagnostic, not e.g. a TLS/config error.
+    [[ "$status" == 124 || "$message" == *'connection reset'* || "$message" == *'connection timed out'* ||
+       "$message" == *'connection was closed before'* || "$message" == *'could not connect to the endpoint url'* ||
+       "$message" == *'read timeout on endpoint url'* || "$message" == *'connect timeout on endpoint url'* ]]
+  fi
+}
+
 s3_command() {
-  run_bounded "$S3_TIMEOUT_SECONDS" "${aws_command[@]}" "$@"
+  local operation="$1" deadline=$((SECONDS + S3_TIMEOUT_SECONDS)) attempt remaining status diagnostics output=/dev/null
+  [[ "$operation" != head-object ]] || output="$workdir/.head-size"
+  shift
+  (( deadline <= S3_RUN_DEADLINE )) || deadline=$S3_RUN_DEADLINE
+  # One deadline covers all attempts AND backoff. The normal five-second
+  # termination grace fits inside the service margin, not another attempt.
+  for attempt in 1 2 3; do
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || fatal "S3 $operation time budget exhausted"
+    # Capture only diagnostics; truncate HEAD stdout on each new attempt.
+    if diagnostics="$(run_bounded "$remaining" "${aws_command[@]}" "$@" 2>&1 >"$output")"; then
+      return 0
+    else
+      status=$?
+    fi
+    if ! s3_transient "$operation" "$status" "$diagnostics"; then
+      fatal "S3 $operation failed (exit $status): $diagnostics"
+    fi
+    if [[ "$operation" == publish ]]; then
+      # Lost ACK: never issue a second marker PUT. The caller must still
+      # confirm the expected size at this run's unique key via bounded HEAD.
+      log "WARNING: ambiguous COMPLETE.json PUT; checking remote marker without re-upload"
+      return 0
+    fi
+    (( attempt < 3 && SECONDS + attempt < deadline )) || fatal "S3 $operation retries exhausted (exit $status): $diagnostics"
+    log "Transient S3 $operation failure (attempt $attempt); retrying in ${attempt}s"
+    sleep "$attempt"
+  done
 }
 log "Checking Garage/S3 bucket access"
-s3_command s3api head-bucket --bucket "$S3_BUCKET" >/dev/null
+s3_command head-bucket s3api head-bucket --bucket "$S3_BUCKET"
 log "Validating encryption recipients with empty input"
 run_bounded "$FILE_TIMEOUT_SECONDS" age --encrypt --recipients-file "$AGE_RECIPIENT_FILE" </dev/null >/dev/null
 
@@ -264,32 +416,41 @@ year="${timestamp:0:4}"
 month="${timestamp:4:2}"
 day="${timestamp:6:2}"
 remote_prefix="${S3_PREFIX}/${year}/${month}/${day}/${backup_id}"
-workdir="$(mktemp -d "$STAGING_ROOT/${backup_id}.XXXXXX")"
+workdir="$(new_slot)"
+: > "$workdir/.owned"
 files_stage="$workdir/files"
-mkdir -m 0700 "$files_stage"
 backup_succeeded=false
+packaged=false
 publication_attempted=false
 
 cleanup() {
   local exit_code=$?
   trap - EXIT
-  if [[ "$backup_succeeded" == true ]]; then
-    rm -rf -- "$workdir"
+  if [[ "$backup_succeeded" != true && "$publication_attempted" == true ]]; then
+    log "WARNING: completion publication was attempted; inspect the remote prefix before assuming it is incomplete"
+  fi
+  if [[ "$backup_succeeded" != true && "$packaged" == true ]] && is_true "$KEEP_FAILED_STAGING"; then
+    # Same-filesystem renames: keep the previous package recoverable until
+    # its verified replacement is in place. No payload is copied.
+    rm -f -- "$workdir/COMPLETE.json" "$workdir/.head-size"
+    verified_retained_package "$workdir" || fatal "Cannot validate failed package for retention"
+    if [[ -d "$failed_dir" ]]; then
+      mv -T -- "$failed_dir" "$rollback_dir"
+    fi
+    mv -T -- "$workdir" "$failed_dir"
+    if [[ -d "$rollback_dir" ]]; then
+      discard_rollback
+    fi
+    log "Backup failed (exit $exit_code); packaged recovery set retained at $failed_dir"
   else
-    if [[ "$publication_attempted" == true ]]; then
-      log "WARNING: completion publication was attempted; inspect the remote prefix before assuming it is incomplete"
-    fi
-    if is_true "$KEEP_FAILED_STAGING"; then
-      log "Backup failed (exit $exit_code); protected staging retained at $workdir; further runs will refuse until reviewed"
-    else
-      rm -rf -- "$workdir"
-    fi
+    remove_work "$workdir"
   fi
   exit "$exit_code"
 }
 trap cleanup EXIT
 trap 'log "ERROR: operation failed (exit $?) at line $LINENO"' ERR
 trap 'fatal "Interrupted by signal"' INT TERM HUP
+mkdir -m 0700 "$files_stage"
 
 copy_file_trees() {
   local relative_path
@@ -392,32 +553,33 @@ unset META_DB_ENCRYPTED_SIZE META_FILES_ENCRYPTED_SIZE META_SCRIPT_VERSION
   sha256sum database.sql.gz.age bookstack-files.tar.gz.age metadata.json > checksums.sha256
 )
 
+check_staging_space 0
+valid_package "$workdir" || fatal "Invalid, incomplete or oversized recovery package"
+packaged=true
+
 verify_remote_size() {
-  local local_path="$1"
-  local object_key="$2"
-  local expected_size actual_size
-  if ! is_true "$VERIFY_REMOTE_SIZE"; then
-    return 0
-  fi
+  local local_path="$1" object_key="$2" expected_size actual_size
   expected_size="$(stat -c %s "$local_path")"
-  actual_size="$(s3_command s3api head-object \
+  s3_command head-object s3api head-object \
     --bucket "$S3_BUCKET" \
     --key "$object_key" \
     --query ContentLength \
-    --output text)"
+    --output text
+  actual_size="$(<"$workdir/.head-size")"
   [[ "$actual_size" == "$expected_size" ]] || fatal "Remote size mismatch for $object_key: expected $expected_size, got $actual_size"
 }
 
 upload_file() {
   local local_path="$1"
   local filename="${2:-$(basename "$local_path")}"
-  local object_key="${remote_prefix}/${filename}"
+  local object_key="${remote_prefix}/${filename}" operation=upload
   log "Uploading $filename"
   check_staging_space 0
   if [[ "$filename" == COMPLETE.json ]]; then
     publication_attempted=true
+    operation=publish
   fi
-  s3_command s3 cp --only-show-errors --no-progress \
+  s3_command "$operation" s3 cp --only-show-errors --no-progress \
     "$local_path" "s3://${S3_BUCKET}/${object_key}"
   verify_remote_size "$local_path" "$object_key"
 }
